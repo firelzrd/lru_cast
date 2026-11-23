@@ -100,7 +100,7 @@ So CAST spends CPU to choose well: it records every read in the page's state wor
 ## How it works
 
 ```
-   a read: fault, read(), folio_mark_accessed(),          the walker, once a tick:
+   a read: fault, read(), folio_mark_accessed(),          the walker, when asked:   
    young bit found by reclaim or the look-around          young bits of every page table (SIMD)
                       │                                              │
                       ▼                                              ▼
@@ -142,7 +142,15 @@ Each type of each lruvec is a cache in two parts:
 - **W**, the window: newcomers in arrival order. It is the stock inactive list.
 - **M**, the main part: everything else, in no order. It is the stock active list.
 
-While W is over its share, its tail meets M's lowest key; the lower goes. A page read once on its way through — a stream — goes; a page read again stays.
+At reclaim W's tail meets M's lowest key; the lower goes. A page read once on its way through — a stream — goes; a page read again joins M.
+
+A newcomer is weighed only once enough is known of it, and how soon that is depends on how it is read:
+
+- An **unmapped file page** is read through `read()`, and every read is recorded as it is made: read once, it is known to be that. These are kept on a list of their own, in arrival order, and its tail meets M's lowest directly. None of them enters M without a second read.
+- A **mapped page** is read through its page tables, and all that is known is what the walker finds. The first young bit is the fault's own and tells nothing, so a mapped newcomer waits four walks before it is weighed, on a list for the walk it came in during; when four walks have ended since, the whole list joins W. Weighed sooner, the heap of a running compiler and a stream never touched again weigh the same. Reclaim never waits for a walk: with nothing else to take, the page that has waited longest goes by its key.
+- A page **written to swap** whose write has ended is put at W's tail to be freed, and is freed from there before anything else is written.
+
+While memory is free W is left to grow past its share: a key does not change while a page is not read, so a page weighed later is weighed the same, and one freed before then is never moved. A worker brings W within its share once free memory is down to what that takes; no CPU adding a page to the LRU does it under the lock.
 
 Pages of one key — read in the same ticks, as many times — are told apart only by which is taken first, and that is chosen for what such ties are. Of pages read once, the sweep's order is kept: a clock, in which a page read again since it was found is passed over, and a newcomer from W wins a tie, being the one read last. Of pages read more than once, a tie is a loop's: a working set cycled through in turn. A loop larger than memory is served best by keeping the same part of itself, so these are ranked by a hash of the page frame — the same of them go first every time, spread evenly over the processes they belong to, and the rest stay and are hit on every pass. Ranked by the sweep's rotating cursor instead, a loop loses the pages it is about to read again.
 
@@ -166,7 +174,9 @@ A read of a sampled page is queued on its CPU, and a worker runs the simulated c
 
 ### Reads of mapped pages
 
-A read of a mapped page leaves only the PTE's young bit. Once a tick the walker reads every process's page tables for young bits — a whole table at once with AVX-512, AVX2 or SSE2 — skips what cannot have been read (an mm no CPU ran, a PMD whose accessed bit is clear, or failing that one reclaim's look-around did not find young), and takes no bit that would add nothing (a page already read this tick). Program text is not walked: reclaim keeps it while it is in use.
+A read of a mapped page leaves only the PTE's young bit. The walker reads every process's page tables for young bits — a whole table at once with AVX-512, AVX2 or SSE2 — skips what cannot have been read (an mm no CPU ran, a PMD whose accessed bit is clear, or failing that one reclaim's look-around did not find young), and takes no bit that would add nothing (a page already read this tick). Program text is not walked: reclaim keeps it while it is in use.
+
+A walk is asked for by what happens — a tick of the clock, newcomers come in to wait (more of them since the last walk than W has weighed), reclaim at work — and never for time having passed: an idle machine is not walked. 250 ms is the least between two walks, since a walk tells a page in use by its having been touched since the walk before; a walk asked for sooner is not made. How often a page is read is counted once a tick; that a page read once is in use at all is told as soon as a walk sees it.
 
 ### Swappiness: measured, not guessed
 
@@ -265,16 +275,15 @@ Patches for each supported kernel are in [`patches/`](patches/):
 
 | Kernel | Patch |
 | :--- | :--- |
-| 6.12.74 | `0001-6.12.74-lru_cast-v0.2.11.patch` |
-| 6.16.12 | `0001-6.16.12-lru_cast-v0.2.11.patch` |
-| 6.18.22 | `0001-6.18.22-lru_cast-v0.2.11.patch` |
-| 7.2.13 | `0001-7.2.13-lru_cast-v0.2.11.patch` |
-| 7.3-rc7 | `0001-7.3-rc7-lru_cast-v0.2.11.patch` |
-| 7.4-rc1 | `0001-7.4-rc1-lru_cast-v0.2.11.patch` |
+| 6.12.74 | `0001-6.12.74-lru_cast-v0.3.0.patch` |
+| 6.16.12 | `0001-6.16.12-lru_cast-v0.3.0.patch` |
+| 6.18.62 | `0001-6.18.62-lru_cast-v0.3.0.patch` |
+| 7.3-rc7 | `0001-7.3-rc7-lru_cast-v0.3.0.patch` |
+| 7.4-rc3 | `0001-7.4-rc3-lru_cast-v0.3.0.patch` |
 
 ```
 cd /path/to/linux
-patch -p1 < 0001-6.12.74-lru_cast-v0.2.11.patch
+patch -p1 < 0001-6.12.74-lru_cast-v0.3.0.patch
 scripts/config -e LRU_CAST
 make olddefconfig
 make -j$(nproc)
@@ -286,8 +295,8 @@ After boot:
 
 ```
 cat /sys/kernel/mm/lru_cast/enabled     # 1
-cat /sys/kernel/mm/lru_cast/version     # 0.2.11
-dmesg | grep lru_cast                   # lru_cast v0.2.11 by Masahito Suzuki
+cat /sys/kernel/mm/lru_cast/version     # 0.3.0
+dmesg | grep lru_cast                   # lru_cast v0.3.0 by Masahito Suzuki
 ```
 
 ### With MGLRU
@@ -311,7 +320,7 @@ Each switch passes through the legacy LRU's lists, as MGLRU's own switch always 
 | :--- | :--- | :--- |
 | x86-64 (AVX-512 / AVX2 / SSE2) | ✅ working | the walker's SIMD path chosen at boot |
 | Other 64-bit architectures | ⚠️ untested | the generic walker builds; not yet run |
-| Linux 6.12, 6.16, 6.18, 7.2, 7.3 | ✅ working | built and run in QEMU, including lockdep builds |
+| Linux 6.12, 6.16, 6.18, 7.3, 7.4 | ✅ working | built and run in QEMU, including lockdep builds |
 | cgroups | ✅ working | per-lruvec; reclaim at `memory.max` and 7.1+ reparenting tested in QEMU |
 | Memory hotplug | ✅ working | QEMU-tested |
 | MGLRU in the same kernel | ✅ working | one on at a time, switched under memory pressure; QEMU-tested with lockdep on all five kernels |
